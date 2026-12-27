@@ -1,0 +1,428 @@
+#!/usr/bin/python3 -I
+"""Unofficial GTK window for the Kerio Control VPN Client on Linux (kerio-kvc service).
+
+SPDX-License-Identifier: MIT
+"""
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
+
+SERVIS = "kerio-kvc"
+ARAYUZ = "kvnet"
+BEKLEME_SN = 30
+# Yalnız sunucu, kullanıcı ve parmak izi; şifre burada tutulmaz.
+AYAR = os.path.expanduser("~/.config/kerio-vpn.json")
+DEBCONF = "/var/cache/debconf/config.dat"
+GUNLUKLER = (("Hatalar", "/var/log/kerio-kvc/error.log"), ("Ayrıntılı", "/var/log/kerio-kvc/debug.log"))
+AYLAR = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+SUNUCU_KALIP = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?")
+
+# pkexec ile root olarak çalışır; ayarlar stdin'den gelir (şifre komut satırında görünmez).
+KOK_KODU = r"""
+import json, os, shutil, subprocess, sys
+import xml.etree.ElementTree as ET
+CONF = "/etc/kerio-kvc.conf"
+a = json.load(sys.stdin)
+sunucu, _, port = a["sunucu"].partition(":")
+port = port or "4090"
+eski = {}
+if os.path.exists(CONF):
+    try:
+        eski = {e.tag: e.text or "" for e in ET.parse(CONF).getroot().find("connections/connection")}
+    except (ET.ParseError, TypeError):
+        pass
+if a["sifre"]:
+    sifre = "XOR:" + "".join("%02x" % (b ^ 85) for b in a["sifre"].encode())
+elif eski.get("password") and (eski.get("server"), eski.get("username")) == (sunucu, a["kullanici"]):
+    sifre = eski["password"]
+else:
+    sys.exit("Sunucu ya da kullanıcı değişti; şifreyi de yazın.")
+kok = ET.Element("config")
+b = ET.SubElement(ET.SubElement(kok, "connections"), "connection", type="persistent")
+for ad, deger in (("server", sunucu), ("port", port), ("username", a["kullanici"]),
+                  ("password", sifre), ("fingerprint", a["parmak_izi"]), ("active", "1")):
+    ET.SubElement(b, ad).text = deger
+ET.indent(kok)
+os.umask(0o077)
+if a["bagli"] and os.path.exists(CONF):  # yalnız çalışan ayar yedeklenir
+    shutil.copy2(CONF, CONF + ".yedek")
+with open(CONF + ".yeni", "w", encoding="utf-8") as f:
+    f.write(ET.tostring(kok, encoding="unicode") + "\n")
+os.chmod(CONF + ".yeni", 0o600)
+os.replace(CONF + ".yeni", CONF)
+# Paket güncellenince dosya debconf'tan yeniden yazılır; orası da aynı kalsın.
+s = {"server": a["sunucu"], "username": a["kullanici"], "fingerprint": a["parmak_izi"]}
+if a["sifre"]:
+    s["password"] = a["sifre"]
+komut = "".join("SET kerio-kvc/%s %s\nFSET kerio-kvc/%s seen true\n" % (k, v, k) for k, v in s.items())
+subprocess.run(["debconf-communicate", "kerio-control-vpnclient"], input=komut, text=True,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o022)
+sys.exit(subprocess.run(["/usr/bin/systemctl", "restart", "kerio-kvc"]).returncode)
+"""
+
+
+EN = {
+    "Hatalar": "Errors",
+    "Ayrıntılı": "Detailed",
+    "Sunucu ya da kullanıcı değişti; şifreyi de yazın.": "The server or user name changed; enter the password too.",
+    "Günlük okunamadı: {}": "Could not read the log: {}",
+    "Sunucu girişi reddetti: kullanıcı adı ya da şifre yanlış.": "The server rejected the login: wrong user name or password.",
+    "Kerio VPN günlüğü": "Kerio VPN log",
+    "Kopyala": "Copy",
+    "Klasör: {}": "Folder: {}",
+    "Kayıt yok.": "No entries.",
+    "Bağlantı ayarları": "Connection settings",
+    "Vazgeç": "Cancel",
+    "Kaydet ve bağlan": "Save and connect",
+    "IP ya da alan adı": "IP address or host name",
+    "Boş bırakırsan değişmez": "Leave empty to keep",
+    "Şifreyi göster": "Show password",
+    "Sunucu (IP)": "Server (IP)",
+    "Kullanıcı adı": "User name",
+    "Şifre": "Password",
+    "Bağlantı ayarları…": "Connection settings…",
+    "Günlüğü göster": "Show log",
+    "Kesiliyor…": "Disconnecting…",
+    "Kes": "Disconnect",
+    "Erişilen ağ: {}": "Reachable networks: {}",
+    "Bağlı": "Connected",
+    "VPN adresi: {}": "VPN address: {}",
+    "Bağlanıyor…": "Connecting…",
+    "Bağlan": "Connect",
+    "VPN adresi alınmadı.": "No VPN address was assigned.",
+    "Bağlantı kurulamadı": "Connection failed",
+    "30 saniyede bir yeniden deneniyor; durdurmak için Kes.": "Retrying every 30 seconds; press Disconnect to stop.",
+    "Bağlı değil": "Not connected",
+    "{} adresine ulaşılamadı. Adresi kontrol edin; ayarlar değişmedi.": "Could not reach {}. Check the address; settings were not changed.",
+    "Bu sunucuya güveniyor musun?": "Do you trust this server?",
+    "Parmak izi: {}": "Fingerprint: {}",
+    "Emin değilsen parmak izini VPN yöneticisine sor.": "If unsure, ask your VPN administrator for the fingerprint.",
+    "İşlem yapılamadı": "The operation failed",
+    "Çıkış kodu {}": "Exit code {}",
+}
+TURKCE = GLib.get_language_names()[0].startswith("tr")
+
+
+def T(metin):
+    """Arayüz metni: sistem dili Türkçe ise olduğu gibi, değilse İngilizcesi."""
+    return metin if TURKCE else EN.get(metin, metin)
+
+
+def calistir(*komut):
+    return subprocess.run(komut, capture_output=True, text=True)
+
+
+def durum_oku():
+    """(servis çalışıyor mu, VPN adresi, VPN'den geçen ağlar)"""
+    calisiyor = calistir("systemctl", "is-active", SERVIS).stdout.strip() == "active"
+    adres, aglar = "", []
+    if calisiyor:
+        try:
+            for a in json.loads(calistir("ip", "-j", "-4", "addr", "show", "dev", ARAYUZ).stdout or "[]"):
+                for b in a.get("addr_info", []):
+                    adres = b.get("local", "")
+            for r in json.loads(calistir("ip", "-j", "-4", "route", "show", "dev", ARAYUZ).stdout or "[]"):
+                if r.get("gateway"):
+                    aglar.append(r["dst"])
+        except ValueError:
+            pass
+    return calisiyor, adres, aglar
+
+
+def gunluk_oku(yol, boyut=200_000):
+    """Günlüğün son bölümü."""
+    try:
+        with open(yol, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            bas = max(0, f.tell() - boyut)
+            f.seek(bas)
+            metin = f.read().decode("utf-8", "replace")
+    except OSError as e:
+        return T("Günlük okunamadı: {}").format(e.strerror)
+    return metin.partition("\n")[2] if bas else metin
+
+
+def son_hata():
+    """(zaman, ileti): hata günlüğünün son satırı; yoksa (0, '')."""
+    satirlar = gunluk_oku(GUNLUKLER[0][1], 4000).strip().splitlines()
+    m = satirlar and re.match(r"\[(\d+)/(\w+)/(\d+) (\d+):(\d+):(\d+)\] (.*)", satirlar[-1])
+    if not m or m[2] not in AYLAR:
+        return 0, ""
+    zaman = time.mktime((int(m[3]), AYLAR.index(m[2]) + 1, int(m[1]), int(m[4]), int(m[5]), int(m[6]), 0, 0, -1))
+    ileti = m[7].removeprefix("libVPN: ")
+    if "Authentication failed" in ileti:
+        ileti = T("Sunucu girişi reddetti: kullanıcı adı ya da şifre yanlış.")
+    return zaman, ileti
+
+
+class GunlukPenceresi(Gtk.Window):
+    def __init__(self, ust):
+        super().__init__(title=T("Kerio VPN günlüğü"), transient_for=ust, destroy_with_parent=True)
+        self.set_default_size(760, 440)
+        kutu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        self.add(kutu)
+        self.defter = Gtk.Notebook()
+        kutu.pack_start(self.defter, True, True, 0)
+        self.sayfalar = []
+        for ad, yol in GUNLUKLER:
+            yazi = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, left_margin=8,
+                                right_margin=8, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            kaydir = Gtk.ScrolledWindow()
+            kaydir.add(yazi)
+            self.defter.append_page(kaydir, Gtk.Label(label=T(ad)))
+            self.sayfalar.append((yol, yazi))
+        alt = Gtk.Box(spacing=8)
+        kopyala = Gtk.Button(label=T("Kopyala"))
+        kopyala.connect("clicked", self.kopyala)
+        alt.pack_start(Gtk.Label(label=T("Klasör: {}").format("/var/log/kerio-kvc"), selectable=True), False, False, 0)
+        alt.pack_end(kopyala, False, False, 0)
+        kutu.pack_start(alt, False, False, 0)
+        self.yenile()
+        zamanlayici = GLib.timeout_add_seconds(2, self.yenile)
+        self.connect("destroy", lambda _: GLib.source_remove(zamanlayici))
+        self.show_all()
+
+    @staticmethod
+    def metin(yazi):
+        t = yazi.get_buffer()
+        return t.get_text(t.get_start_iter(), t.get_end_iter(), False)
+
+    def yenile(self):
+        for yol, yazi in self.sayfalar:
+            yeni = gunluk_oku(yol) or T("Kayıt yok.")
+            if yeni != self.metin(yazi):  # değişmediyse kaydırma yeri bozulmasın
+                tampon = yazi.get_buffer()
+                tampon.set_text(yeni)
+                son = tampon.create_mark(None, tampon.get_end_iter(), False)
+                yazi.scroll_to_mark(son, 0, True, 0, 1)
+        return True
+
+    def kopyala(self, _):
+        yazi = self.sayfalar[self.defter.get_current_page()][1]
+        Gtk.Clipboard.get_default(self.get_display()).set_text(self.metin(yazi), -1)
+
+
+def ayar_oku():
+    try:
+        with open(AYAR, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        pass
+    # İlk açılış: paket kurulurken girilen değerler
+    ayar, ad = {}, ""
+    adlar = {"kerio-kvc/server": "sunucu", "kerio-kvc/username": "kullanici", "kerio-kvc/fingerprint": "parmak_izi"}
+    try:
+        with open(DEBCONF, encoding="utf-8", errors="replace") as f:
+            for satir in f:
+                anahtar, _, deger = satir.rstrip("\n").partition(": ")
+                if anahtar == "Name":
+                    ad = adlar.get(deger, "")
+                elif anahtar == "Value" and ad:
+                    ayar[ad] = deger
+    except OSError:
+        pass
+    return ayar
+
+
+def ayar_yaz(ayar):
+    os.makedirs(os.path.dirname(AYAR), exist_ok=True)
+    with open(AYAR, "w", encoding="utf-8") as f:
+        json.dump(ayar, f, ensure_ascii=False)
+
+
+def parmak_izi_al(sunucu):
+    """Sunucu sertifikasının MD5 parmak izi (Kerio istemcisinin beklediği biçim); alınamazsa ''."""
+    adres = sunucu if ":" in sunucu else sunucu + ":4090"
+    try:
+        s = subprocess.run(["openssl", "s_client", "-connect", adres], input="\n",
+                           capture_output=True, text=True, errors="replace", timeout=15)
+        x = subprocess.run(["openssl", "x509", "-fingerprint", "-md5", "-noout"], input=s.stdout,
+                           capture_output=True, text=True, timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    return x.stdout.strip().partition("=")[2]
+
+
+class AyarPenceresi(Gtk.Dialog):
+    def __init__(self, ust):
+        super().__init__(title=T("Bağlantı ayarları"), transient_for=ust, modal=True, resizable=False)
+        ayar = ayar_oku()
+        self.add_button(T("Vazgeç"), Gtk.ResponseType.CANCEL)
+        self.kaydet = self.add_button(T("Kaydet ve bağlan"), Gtk.ResponseType.OK)
+        self.kaydet.get_style_context().add_class("suggested-action")
+        self.set_default_response(Gtk.ResponseType.OK)
+        izgara = Gtk.Grid(row_spacing=10, column_spacing=12, margin=18)
+        self.get_content_area().add(izgara)
+        self.sunucu = Gtk.Entry(text=ayar.get("sunucu", ""), width_chars=28, placeholder_text=T("IP ya da alan adı"))
+        self.kullanici = Gtk.Entry(text=ayar.get("kullanici", ""))
+        self.sifre = Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD,
+                               placeholder_text=T("Boş bırakırsan değişmez"))
+        goster = Gtk.CheckButton(label=T("Şifreyi göster"))
+        goster.connect("toggled", lambda g: self.sifre.set_visibility(g.get_active()))
+        for i, (ad, alan) in enumerate(((T("Sunucu (IP)"), self.sunucu), (T("Kullanıcı adı"), self.kullanici),
+                                        (T("Şifre"), self.sifre))):
+            alan.set_activates_default(True)
+            alan.connect("changed", self.denetle)
+            izgara.attach(Gtk.Label(label=ad, xalign=1), 0, i, 1, 1)
+            izgara.attach(alan, 1, i, 1, 1)
+        izgara.attach(goster, 1, 3, 1, 1)
+        self.denetle()
+        self.show_all()
+
+    def degerler(self):
+        return {"sunucu": self.sunucu.get_text().strip(), "kullanici": self.kullanici.get_text().strip(),
+                "sifre": self.sifre.get_text()}
+
+    def denetle(self, *_):
+        d = self.degerler()
+        self.kaydet.set_sensitive(bool(SUNUCU_KALIP.fullmatch(d["sunucu"]) and d["kullanici"]))
+
+
+class Pencere(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Kerio VPN", resizable=False)
+        self.set_default_size(340, -1)
+        self.set_icon_name("network-vpn")
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.islem = None  # "start" / "stop" sürerken
+        self.bitis = 0
+        self.baslangic = 0
+
+        kutu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=24)
+        self.add(kutu)
+        self.simge = Gtk.Image(pixel_size=64)
+        self.baslik = Gtk.Label()
+        self.ayrinti = Gtk.Label(justify=Gtk.Justification.CENTER, wrap=True, max_width_chars=40)
+        self.dugme = Gtk.Button()
+        self.dugme.connect("clicked", self.tiklandi)
+        self.ayar_dugme = Gtk.Button(label=T("Bağlantı ayarları…"))
+        self.ayar_dugme.connect("clicked", self.ayar_ac)
+        gunluk = Gtk.Button(label=T("Günlüğü göster"))
+        gunluk.connect("clicked", lambda _: GunlukPenceresi(self).present())
+        for w in (self.simge, self.baslik, self.ayrinti, self.dugme, self.ayar_dugme, gunluk):
+            kutu.pack_start(w, False, False, 0)
+        self.yenile()
+        GLib.timeout_add_seconds(2, self.yenile)
+        self.show_all()
+
+    def yaz(self, simge, baslik, ayrinti, dugme, sinif=None):
+        self.simge.set_from_icon_name(simge, Gtk.IconSize.DIALOG)
+        self.simge.set_pixel_size(64)
+        self.baslik.set_markup(f"<big><b>{GLib.markup_escape_text(baslik)}</b></big>")
+        self.ayrinti.set_text(ayrinti)
+        self.dugme.set_label(dugme)
+        self.dugme.set_sensitive(self.islem is None)
+        self.ayar_dugme.set_sensitive(self.islem is None)
+        stil = self.dugme.get_style_context()
+        for s in ("suggested-action", "destructive-action"):
+            stil.remove_class(s)
+        if sinif:
+            stil.add_class(sinif)
+
+    def yenile(self):
+        calisiyor, adres, aglar = durum_oku()
+        self.calisiyor = calisiyor
+        if self.islem == "start" and self.bitis and (
+                adres or GLib.get_monotonic_time() > self.bitis or son_hata()[0] >= self.baslangic):
+            self.islem = None
+        if self.islem == "stop":
+            self.yaz("network-vpn-acquiring-symbolic", T("Kesiliyor…"), "", T("Kes"))
+        elif adres:
+            ek = "\n" + T("Erişilen ağ: {}").format(", ".join(aglar)) if aglar else ""
+            self.yaz("network-vpn-symbolic", T("Bağlı"), T("VPN adresi: {}").format(adres) + ek, T("Kes"), "destructive-action")
+        elif self.islem == "start":
+            self.yaz("network-vpn-acquiring-symbolic", T("Bağlanıyor…"), "", T("Bağlan"))
+        elif calisiyor:
+            zaman, ileti = son_hata()
+            if time.time() - zaman > 90:  # servis 30 saniyede bir yeniden dener; daha eskisi bu denemeye ait değil
+                ileti = T("VPN adresi alınmadı.")
+            self.yaz("network-vpn-no-route-symbolic", T("Bağlantı kurulamadı"),
+                     ileti + "\n" + T("30 saniyede bir yeniden deneniyor; durdurmak için Kes."),
+                     T("Kes"), "destructive-action")
+        else:
+            self.yaz("network-vpn-disconnected-symbolic", T("Bağlı değil"), "", T("Bağlan"), "suggested-action")
+        return True
+
+    def ayar_ac(self, _):
+        p = AyarPenceresi(self)
+        tamam = p.run() == Gtk.ResponseType.OK
+        yeni = p.degerler()
+        p.destroy()
+        if not tamam:
+            return
+        self.islem, self.bitis = "start", 0
+        self.yenile()
+        threading.Thread(target=lambda: GLib.idle_add(self.iz_geldi, yeni, parmak_izi_al(yeni["sunucu"])),
+                         daemon=True).start()
+
+    def iz_geldi(self, yeni, iz):
+        eski = ayar_oku()
+        if not iz:
+            self.bitti("ayar", 1, T("{} adresine ulaşılamadı. Adresi kontrol edin; ayarlar değişmedi.").format(yeni["sunucu"]))
+            return False
+        if (eski.get("sunucu"), eski.get("parmak_izi")) != (yeni["sunucu"], iz):
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                  buttons=Gtk.ButtonsType.YES_NO, text=T("Bu sunucuya güveniyor musun?"))
+            d.format_secondary_text("\n".join((yeni["sunucu"], T("Parmak izi: {}").format(iz), "",
+                                               T("Emin değilsen parmak izini VPN yöneticisine sor."))))
+            cevap = d.run()
+            d.destroy()
+            if cevap != Gtk.ResponseType.YES:
+                self.bitti("ayar", 126, "")
+                return False
+        yeni["parmak_izi"] = iz
+        yeni["bagli"] = bool(durum_oku()[1])
+        threading.Thread(target=self.ayar_uygula, args=(yeni,), daemon=True).start()
+        return False
+
+    def ayar_uygula(self, yeni):
+        s = subprocess.run(["pkexec", "/usr/bin/python3", "-I", "-c", KOK_KODU],
+                           input=json.dumps(yeni), capture_output=True, text=True)
+        if s.returncode == 0:
+            ayar_yaz({k: v for k, v in yeni.items() if k not in ("sifre", "bagli")})
+        GLib.idle_add(self.bitti, "start", s.returncode, s.stderr.strip())
+
+    def tiklandi(self, _):
+        self.islem = "stop" if self.calisiyor else "start"
+        self.bitis = 0
+        self.yenile()
+        threading.Thread(target=self.uygula, args=(self.islem,), daemon=True).start()
+
+    def uygula(self, islem):
+        s = calistir("pkexec", "/usr/bin/systemctl", islem, SERVIS)
+        GLib.idle_add(self.bitti, islem, s.returncode, s.stderr.strip())
+
+    def bitti(self, islem, kod, hata):
+        if kod == 0 and islem == "start":
+            self.bitis = GLib.get_monotonic_time() + BEKLEME_SN * 1_000_000
+            self.baslangic = int(time.time())
+        else:
+            self.islem = None
+        self.yenile()
+        if kod not in (0, 126):  # 126: şifre penceresi kapatıldı
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+                                  buttons=Gtk.ButtonsType.CLOSE, text=T("İşlem yapılamadı"))
+            d.format_secondary_text(T(hata) if hata else T("Çıkış kodu {}").format(kod))
+            d.run()
+            d.destroy()
+        return False
+
+
+class Uygulama(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.qnicteknoloji.KerioVpnGui", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        (self.get_active_window() or Pencere(self)).present()
+
+
+if __name__ == "__main__":
+    Uygulama().run()
