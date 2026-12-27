@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs for the current user (no root needed).
 set -eu
-ID=io.github.qnicteknoloji.KerioVpnGui
+ID=io.github.lepusteknoloji.KerioVpnGui
 BIN="$HOME/.local/bin/kerio-vpn"
 APPS="$HOME/.local/share/applications"
 

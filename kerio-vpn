@@ -418,7 +418,7 @@ class Pencere(Gtk.ApplicationWindow):
 
 class Uygulama(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="io.github.qnicteknoloji.KerioVpnGui", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        super().__init__(application_id="io.github.lepusteknoloji.KerioVpnGui", flags=Gio.ApplicationFlags.FLAGS_NONE)
 
     def do_activate(self):
         (self.get_active_window() or Pencere(self)).present()

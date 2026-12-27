@@ -25,7 +25,7 @@ Developed on Debian 12 (GNOME, Wayland) with client 10.0.1. Other setups are unt
 ## Install
 
 ```bash
-git clone https://github.com/qnicteknoloji/kerio-vpn-gui.git
+git clone https://github.com/LepusTeknoloji/kerio-vpn-gui.git
 cd kerio-vpn-gui
 ./install.sh
 ```
@@ -35,7 +35,7 @@ Then open **Kerio VPN** from the application menu.
 To uninstall, delete these files; the VPN client and its settings are not affected:
 
 - `~/.local/bin/kerio-vpn`
-- `~/.local/share/applications/io.github.qnicteknoloji.KerioVpnGui.desktop`
+- `~/.local/share/applications/io.github.lepusteknoloji.KerioVpnGui.desktop`
 - `~/.config/kerio-vpn.json`
 
 ## How it works
@@ -59,7 +59,7 @@ Linux'ta arayüzü olmayan **Kerio Control VPN Client** için küçük bir pence
 
 ```bash
 sudo apt install python3-gi gir1.2-gtk-3.0 pkexec openssl
-git clone https://github.com/qnicteknoloji/kerio-vpn-gui.git
+git clone https://github.com/LepusTeknoloji/kerio-vpn-gui.git
 cd kerio-vpn-gui
 ./install.sh
 ```
